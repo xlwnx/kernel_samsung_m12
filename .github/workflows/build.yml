@@ -123,6 +123,7 @@ jobs:
                 CLANG_TRIPLE=aarch64-linux-gnu-
                 CROSS_COMPILE=aarch64-linux-android-
                 LLVM_IAS=0
+                HOSTCFLAGS="-fcommon"
               )
               clang --version | head -n 1
               make "${make_args[@]}" "$DEFCONFIG"
@@ -146,6 +147,7 @@ jobs:
               STRIP=llvm-strip
               CLANG_TRIPLE=aarch64-linux-gnu-
               CROSS_COMPILE=aarch64-linux-gnu-
+              HOSTCFLAGS="-fcommon"
               KCFLAGS="-mcpu=cortex-a55 -O2 -Wno-error"
             )
             clang --version | head -n 1
