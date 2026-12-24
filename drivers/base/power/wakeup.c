@@ -1323,9 +1323,16 @@ static int __init wakeup_sources_debugfs_init(void)
 {
 	wakeup_sources_stats_dentry = debugfs_create_file("wakeup_sources",
 			S_IRUGO, NULL, NULL, &wakeup_sources_stats_fops);
+	return 0;
+}
+
+postcore_initcall(wakeup_sources_debugfs_init);
+
+static int __init boeffla_wl_blocker_init(void)
+{
 	if (misc_register(&boeffla_wl_blocker_device))
 		pr_err("boeffla_wl_blocker: failed to register misc device\n");
 	return 0;
 }
 
-postcore_initcall(wakeup_sources_debugfs_init);
+late_initcall(boeffla_wl_blocker_init);

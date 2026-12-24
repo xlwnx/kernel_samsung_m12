@@ -10,7 +10,35 @@
 #include "asv.h"
 
 #define ECT_DUMMY_SFR	(0xFFFFFFFF)
+extern bool xlwnx_oc_enabled;
 unsigned int asv_table_ver = 0;
+
+static void xlwnx_unlock_vclk_max(struct vclk *vclk)
+{
+	unsigned int cap_khz = 0, best = 0;
+	int i;
+
+	if (!xlwnx_oc_enabled || !vclk || !vclk->lut)
+		return;
+
+	if (vclk->margin_id == MARGIN_LIT || vclk->margin_id == MARGIN_BIG)
+		cap_khz = 2210000;
+	else if (vclk->margin_id == MARGIN_G3D)
+		cap_khz = 1196000;
+	else
+		return;
+
+	for (i = 0; i < vclk->num_rates; i++) {
+		if (vclk->lut[i].rate <= cap_khz && vclk->lut[i].rate > best)
+			best = vclk->lut[i].rate;
+	}
+
+	if (best > vclk->max_freq) {
+		pr_info("xlwnx_oc: vclk unlock %s max_freq %u -> %u kHz\n",
+			vclk->name ? vclk->name : "?", vclk->max_freq, best);
+		vclk->max_freq = best;
+	}
+}
 unsigned int main_rev;
 unsigned int sub_rev;
 
@@ -612,6 +640,7 @@ static int vclk_get_asv_info(struct vclk *vclk)
 		vclk->resume_freq = -1;
 
 minmax_skip:
+	xlwnx_unlock_vclk_max(vclk);
 	pr_debug("   num_rates    : %7d\n", vclk->num_rates);
 	pr_debug("   num_clk_list : %7d\n", vclk->num_list);
 	pr_debug("   max_freq     : %7d\n", vclk->max_freq);

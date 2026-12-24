@@ -98,7 +98,7 @@ jobs:
         run: |
           set -euo pipefail
           TC="${{ runner.temp }}/toolchains"
-          MODE="${{ github.event.inputs.compiler_mode || 'auto' }}"
+          MODE="${{ github.event.inputs.compiler_mode || 'stock-r353983c' }}"
           JOBS="$(nproc --all)"
 
           case "$MODE" in
@@ -137,7 +137,7 @@ jobs:
               O=out
               ARCH=arm64
               LLVM=1
-              LLVM_IAS=1
+              LLVM_IAS=0
               CC=clang
               LD=ld.lld
               AR=llvm-ar
@@ -294,10 +294,10 @@ jobs:
           '; } # end properties
 
           ### AnyKernel install
-          block=/dev/block/by-name/boot;
-          is_slot_device=0;
-          ramdisk_compression=auto;
-          patch_vbmeta_flag=auto;
+          BLOCK=/dev/block/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
 
           . tools/ak3-core.sh;
 

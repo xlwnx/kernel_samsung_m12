@@ -18,7 +18,7 @@
 #define EXYNOS3830_FIN_KHZ	(26000ULL)
 #define XLWNX_OC_MAX_DOMAINS	(16)
 
-static bool xlwnx_oc_enabled = true;
+bool xlwnx_oc_enabled = true;
 static int __init xlwnx_oc_setup(char *str)
 {
 	int val;
@@ -115,8 +115,23 @@ static void xlwnx_try_oc_domain(void __iomem *sram_base,
 	}
 
 	if (stock_rate >= target_khz) {
-		xlwnx_oc_log("%s: stock top=%u kHz already >= target %u\n",
-			     vclk->name ? vclk->name : "?", stock_rate, target_khz);
+		/* Samsung's sram_fvmap already carries higher factory OPP(s); unlock vclk ceiling. */
+		unsigned int cap_khz = (vclk->margin_id == MARGIN_G3D) ? 1196000 : 2210000;
+		unsigned int unlock_khz = (stock_rate <= cap_khz) ? stock_rate : cap_khz;
+
+		if (vclk->max_freq < unlock_khz) {
+			pr_info("xlwnx_oc: unlock %s vclk->max_freq %u -> %u kHz (fvmap top=%u kHz, %u uV)\n",
+				vclk->name ? vclk->name : "?", vclk->max_freq,
+				unlock_khz, stock_rate, stock_volt);
+			xlwnx_oc_log("%s: UNLOCKED %u -> %u kHz (fvmap top=%u kHz, %u uV)\n",
+				     vclk->name ? vclk->name : "?", vclk->max_freq,
+				     unlock_khz, stock_rate, stock_volt);
+			vclk->max_freq = unlock_khz;
+		} else {
+			xlwnx_oc_log("%s: top=%u kHz (%u uV) [vclk max=%u kHz]\n",
+				     vclk->name ? vclk->name : "?", stock_rate,
+				     stock_volt, vclk->max_freq);
+		}
 		return;
 	}
 
@@ -700,6 +715,15 @@ static void fvmap_copy_from_sram(void __iomem *map_base, void __iomem *sram_base
 		}
 
 		xlwnx_try_oc_domain(sram_base, &fvmap_header[i], vclk, old);
+
+		if (vclk->margin_id == MARGIN_LIT || vclk->margin_id == MARGIN_BIG ||
+		    vclk->margin_id == MARGIN_G3D) {
+			unsigned int lv, show = min((unsigned int)fvmap_header[i].num_of_lv, 4U);
+
+			for (lv = 0; lv < show; lv++)
+				xlwnx_oc_log("  lv[%u]: %u kHz, %u uV\n",
+					     lv, old->table[lv].rate, old->table[lv].volt);
+		}
 
 		for (j = 0; j < fvmap_header[i].num_of_lv; j++) {
 			new->table[j].rate = old->table[j].rate;
