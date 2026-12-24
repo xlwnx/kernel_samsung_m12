@@ -82,11 +82,20 @@ static int gpex_clock_update_config_data_from_dt()
 	struct freq_volt *fv_array;
 	int asv_lv_num;
 	int i, j;
+	int dt_max_clock;
 
-	clk_info.gpu_max_clock = gpexbe_devicetree_get_int(gpu_max_clock);
+	dt_max_clock = gpexbe_devicetree_get_int(gpu_max_clock);
+	clk_info.gpu_max_clock = dt_max_clock;
 	clk_info.gpu_min_clock = gpexbe_devicetree_get_int(gpu_min_clock);
 	clk_info.boot_clock = gpexbe_clock_get_boot_freq();
 	clk_info.gpu_max_clock_limit = gpexbe_clock_get_max_freq();
+
+	/* Allow fvmap OC clocks above the stock DT gpu_max_clock ceiling. */
+	if (clk_info.gpu_max_clock_limit > clk_info.gpu_max_clock) {
+		pr_info("gpex_clock: unlocking OC max clock %d -> %d kHz\n",
+			clk_info.gpu_max_clock, clk_info.gpu_max_clock_limit);
+		clk_info.gpu_max_clock = clk_info.gpu_max_clock_limit;
+	}
 
 	/* TODO: rename the table_size variable to something more sensible like  row_cnt */
 	clk_info.table_size = gpexbe_devicetree_get_int(gpu_dvfs_table_size.row);
@@ -108,10 +117,25 @@ static int gpex_clock_update_config_data_from_dt()
 		dt_clock_item *dt_clock_table = gpexbe_devicetree_get_clock_table();
 
 		if (cal_freq <= clk_info.gpu_max_clock && cal_freq >= clk_info.gpu_min_clock) {
+			bool matched = false;
+
 			for (j = 0; j < clk_info.table_size; j++) {
 				if (cal_freq == dt_clock_table[j].clock) {
 					clk_info.table[j].clock = cal_freq;
 					clk_info.table[j].voltage = cal_vol;
+					matched = true;
+				}
+			}
+			/* Map overclocked top CAL frequency onto the stock top DT slot. */
+			if (!matched && cal_freq > dt_max_clock) {
+				for (j = 0; j < clk_info.table_size; j++) {
+					if (dt_clock_table[j].clock == dt_max_clock) {
+						dt_clock_table[j].clock = cal_freq;
+						clk_info.table[j].clock = cal_freq;
+						clk_info.table[j].voltage = cal_vol;
+						dt_max_clock = cal_freq;
+						break;
+					}
 				}
 			}
 		}

@@ -1,0 +1,351 @@
+name: Build xlwnx-OC Kernel (SM-M127F)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      compiler_mode:
+        description: 'Compiler strategy (auto tries modern ThinLTO -> modern O2 -> stock r353983c)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - modern-thinlto
+          - modern-o2
+          - stock-r353983c
+      publish_release:
+        description: 'Also publish a GitHub Release for this build'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  ARCH: arm64
+  SUBARCH: arm64
+  PLATFORM_VERSION: '13'
+  ANDROID_MAJOR_VERSION: 't'
+  DEFCONFIG: exynos850-m12nsxx_defconfig
+  KBUILD_BUILD_USER: xlwnx
+  KBUILD_BUILD_HOST: github-actions
+  CLANG_MODERN_URL: 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2022/clang-r450784e.tar.gz'
+  CLANG_STOCK_URL: 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r353983c.tar.gz'
+  GCC49_URL: 'https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/+archive/refs/tags/android-11.0.0_r48.tar.gz'
+  WG_TAG: 'v1.0.20220627'
+
+jobs:
+  build:
+    name: Compile SM-M127F Kernel & Pack AnyKernel3
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl flex git kmod libelf-dev \
+            libncurses-dev libssl-dev lz4 python3 rsync unzip wget xz-utils \
+            zip zlib1g-dev binutils-aarch64-linux-gnu device-tree-compiler
+
+      - name: Cache toolchains
+        uses: actions/cache@v4
+        id: tc-cache
+        with:
+          path: ${{ runner.temp }}/toolchains
+          key: sm-m127f-tc-v1-r450784e-r353983c-gcc49
+
+      - name: Download toolchains (if not cached)
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          TC="${{ runner.temp }}/toolchains"
+          mkdir -p "$TC/clang-modern" "$TC/clang-stock" "$TC/gcc49"
+          echo "Downloading AOSP Clang r450784e..."
+          curl -fsSL "$CLANG_MODERN_URL" | tar -xz -C "$TC/clang-modern"
+          echo "Downloading stock AOSP Clang r353983c..."
+          curl -fsSL "$CLANG_STOCK_URL" | tar -xz -C "$TC/clang-stock"
+          echo "Downloading AOSP GCC 4.9 binutils..."
+          curl -fsSL "$GCC49_URL" | tar -xz -C "$TC/gcc49"
+
+      - name: Integrate WireGuard (wireguard-linux-compat)
+        run: |
+          set -euo pipefail
+          if [ ! -d net/wireguard ]; then
+            git clone --depth 1 --branch "$WG_TAG" https://git.zx2c4.com/wireguard-linux-compat "${{ runner.temp }}/wg"
+            "${{ runner.temp }}/wg/kernel-tree-scripts/create-patch.sh" | patch -p1
+            rm -rf "${{ runner.temp }}/wg"
+          fi
+          scripts/config --file "arch/arm64/configs/$DEFCONFIG" \
+            --enable NET_UDP_TUNNEL \
+            --enable WIREGUARD
+          echo "WireGuard integrated from tag $WG_TAG."
+
+      - name: Build kernel (staged compiler fallback)
+        id: compile
+        run: |
+          set -euo pipefail
+          TC="${{ runner.temp }}/toolchains"
+          MODE="${{ github.event.inputs.compiler_mode || 'auto' }}"
+          JOBS="$(nproc --all)"
+
+          case "$MODE" in
+            auto) STAGES="modern-thinlto modern-o2 stock-r353983c" ;;
+            *)    STAGES="$MODE" ;;
+          esac
+
+          build_stage() {
+            local stage="$1"
+            echo "============================================================"
+            echo "Trying build stage: $stage (jobs=$JOBS)"
+            echo "============================================================"
+            rm -rf out
+            mkdir -p out
+
+            if [ "$stage" = "stock-r353983c" ]; then
+              export PATH="$TC/clang-stock/bin:$TC/gcc49/bin:/usr/bin:/bin"
+              local make_args=(
+                O=out
+                ARCH=arm64
+                CC=clang
+                CLANG_TRIPLE=aarch64-linux-gnu-
+                CROSS_COMPILE=aarch64-linux-android-
+                LLVM_IAS=0
+              )
+              clang --version | head -n 1
+              make "${make_args[@]}" "$DEFCONFIG"
+              make "${make_args[@]}" olddefconfig
+              make "${make_args[@]}" -j"$JOBS" Image 2>&1 | tee "out/build_${stage}.log"
+              return "${PIPESTATUS[0]}"
+            fi
+
+            export PATH="$TC/clang-modern/bin:/usr/bin:/bin"
+            local make_args=(
+              O=out
+              ARCH=arm64
+              LLVM=1
+              LLVM_IAS=1
+              CC=clang
+              LD=ld.lld
+              AR=llvm-ar
+              NM=llvm-nm
+              OBJCOPY=llvm-objcopy
+              OBJDUMP=llvm-objdump
+              STRIP=llvm-strip
+              CLANG_TRIPLE=aarch64-linux-gnu-
+              CROSS_COMPILE=aarch64-linux-gnu-
+              KCFLAGS="-mcpu=cortex-a55 -O2 -Wno-error"
+            )
+            clang --version | head -n 1
+            make "${make_args[@]}" "$DEFCONFIG"
+
+            if [ "$stage" = "modern-thinlto" ]; then
+              scripts/config --file out/.config \
+                --disable LTO_NONE \
+                --enable LTO_CLANG \
+                --enable THINLTO || true
+            else
+              scripts/config --file out/.config \
+                --disable LTO_CLANG \
+                --disable THINLTO \
+                --enable LTO_NONE || true
+            fi
+
+            make "${make_args[@]}" olddefconfig
+            if [ "$stage" = "modern-thinlto" ] && ! grep -q '^CONFIG_LTO_CLANG=y' out/.config; then
+              echo "CONFIG_LTO_CLANG is unavailable in this 4.19 tree; skipping thinlto stage."
+              return 2
+            fi
+            make "${make_args[@]}" -j"$JOBS" Image 2>&1 | tee "out/build_${stage}.log"
+            return "${PIPESTATUS[0]}"
+          }
+
+          WINNING=""
+          ATTEMPTS=""
+          for s in $STAGES; do
+            set +e
+            build_stage "$s"
+            rc=$?
+            set -e
+            if [ "$rc" -eq 0 ] && [ -f out/arch/arm64/boot/Image ]; then
+              WINNING="$s"
+              ATTEMPTS="${ATTEMPTS}- \`$s\`: SUCCESS\n"
+              break
+            else
+              ATTEMPTS="${ATTEMPTS}- \`$s\`: failed (exit $rc)\n"
+              if [ -f "out/build_${s}.log" ]; then
+                mkdir -p "${{ runner.temp }}/fail-logs"
+                cp "out/build_${s}.log" "${{ runner.temp }}/fail-logs/build_${s}.log" || true
+                echo "--- Last 80 lines of failed stage $s ---"
+                tail -n 80 "out/build_${s}.log" || true
+              fi
+            fi
+          done
+
+          {
+            echo "## xlwnx-OC Build Summary"
+            echo ""
+            echo "### Compiler Stages"
+            printf "%b\n" "$ATTEMPTS"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -z "$WINNING" ]; then
+            echo "::error::All compiler stages failed!"
+            exit 1
+          fi
+
+          echo "winning_stage=$WINNING" >> "$GITHUB_OUTPUT"
+          if [ "$WINNING" = "stock-r353983c" ]; then
+            CC_VER="$("$TC/clang-stock/bin/clang" --version | head -n 1)"
+          else
+            CC_VER="$("$TC/clang-modern/bin/clang" --version | head -n 1)"
+          fi
+          echo "compiler_ver=$CC_VER" >> "$GITHUB_OUTPUT"
+
+          echo "### Final Config Verification" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          for sym in \
+            CONFIG_LOCALVERSION \
+            CONFIG_LTO_CLANG \
+            CONFIG_THINLTO \
+            CONFIG_LTO_NONE \
+            CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL \
+            CONFIG_CPU_FREQ_GOV_BLU_SCHEDUTIL \
+            CONFIG_CPU_FREQ_GOV_ONDEMAND \
+            CONFIG_CPU_FREQ_GOV_CONSERVATIVE \
+            CONFIG_CPU_FREQ_GOV_POWERSAVE \
+            CONFIG_CPU_FREQ_GOV_USERSPACE \
+            CONFIG_IOSCHED_BFQ \
+            CONFIG_CRYPTO_LZ4 \
+            CONFIG_CRYPTO_ZSTD \
+            CONFIG_TCP_CONG_BBR \
+            CONFIG_TCP_CONG_WESTWOOD \
+            CONFIG_TCP_CONG_HTCP \
+            CONFIG_DEFAULT_TCP_CONG \
+            CONFIG_WIREGUARD \
+            CONFIG_SECURITY_DEFEX \
+            CONFIG_FIVE \
+            CONFIG_PROCA \
+            CONFIG_SECURITY_DSMS \
+            CONFIG_SECURITY_SELINUX \
+            CONFIG_SECURITY_SELINUX_DEVELOP; do
+            grep -E "^(${sym}=|# ${sym} is not set)" out/.config || echo "$sym: (absent)"
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Kernel Image size: $(stat -c%s out/arch/arm64/boot/Image) bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload failure logs on error
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-failure-logs-${{ github.sha }}
+          path: ${{ runner.temp }}/fail-logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Package AnyKernel3 flashable ZIP
+        id: pack
+        run: |
+          set -euo pipefail
+          STAGE="${{ steps.compile.outputs.winning_stage }}"
+          BUILD_DATE="$(date -u +%Y%m%d)"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          ZIP_NAME="xlwnx-OC-SM-M127F-${BUILD_DATE}-${SHORT_SHA}-${STAGE}.zip"
+
+          AK3="${{ runner.temp }}/AnyKernel3"
+          rm -rf "$AK3"
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3 "$AK3"
+          rm -rf "$AK3/.git" "$AK3/README.md" "$AK3/LICENSE"
+
+          cat > "$AK3/anykernel.sh" << 'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          ### AnyKernel setup
+          properties() { '
+          kernel.string=xlwnx-OC Kernel for Samsung Galaxy M12 (SM-M127F)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=m12
+          device.name2=SM-M127F
+          device.name3=m12nsxx
+          device.name4=SM_M127F
+          device.name5=
+          supported.versions=13
+          supported.patchlevels=
+          '; } # end properties
+
+          ### AnyKernel install
+          block=/dev/block/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          . tools/ak3-core.sh;
+
+          # Preserve stock verified DTB & Magisk/stock ramdisk; flash kernel Image only.
+          dump_boot;
+          write_boot;
+          ## end install
+          EOF
+          sed -i 's/^          //' "$AK3/anykernel.sh"
+          chmod 755 "$AK3/anykernel.sh"
+
+          cp out/arch/arm64/boot/Image "$AK3/Image"
+          mkdir -p dist
+          (cd "$AK3" && zip -r9 "$GITHUB_WORKSPACE/dist/$ZIP_NAME" . -x '*.git*' 'placeholder' '*~')
+          (cd dist && sha256sum "$ZIP_NAME" > SHA256SUMS.txt)
+
+          echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
+          echo "zip_path=dist/$ZIP_NAME" >> "$GITHUB_OUTPUT"
+
+          {
+            echo ""
+            echo "### Artifact"
+            echo "- File: \`$ZIP_NAME\`"
+            echo "- Compiler: \`${{ steps.compile.outputs.compiler_ver }}\`"
+            echo "- Winning stage: \`$STAGE\`"
+            echo "- SHA-256: \`$(cut -d' ' -f1 dist/SHA256SUMS.txt)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload AnyKernel3 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.zip_name }}
+          path: dist/
+          retention-days: 30
+
+      - name: Publish GitHub Release (on v* tag or manual request)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('build-{0}', github.run_number) }}
+          name: xlwnx-OC SM-M127F (${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('build-{0}', github.run_number) }})
+          body: |
+            Custom gaming/performance kernel for **Samsung Galaxy M12 (`SM-M127F` / `M127FXXS9DXJ1`, Android 13 One UI 5.x)**.
+
+            - **Compiler stage:** `${{ steps.compile.outputs.winning_stage }}`
+            - **Compiler:** `${{ steps.compile.outputs.compiler_ver }}`
+            - **Flash via TWRP** (AnyKernel3 — preserves stock DTB & Magisk ramdisk).
+            - **Fallback note:** Backup your stock `boot` partition in TWRP before flashing.
+          files: |
+            dist/${{ steps.pack.outputs.zip_name }}
+            dist/SHA256SUMS.txt
+          draft: false
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/v') }}

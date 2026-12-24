@@ -132,6 +132,10 @@ static ssize_t sel_read_enforce(struct file *filp, char __user *buf,
 }
 
 #ifdef CONFIG_SECURITY_SELINUX_DEVELOP
+/* Keep initial boot permissive (absorb PID 1's first enforce=1 write),
+ * while allowing runtime setenforce 0/1 toggles afterward. */
+static bool selinux_boot_permissive_consumed;
+
 static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
 				 size_t count, loff_t *ppos)
 
@@ -158,6 +162,14 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
 		goto out;
 
 	new_value = !!new_value;
+
+	if (!selinux_boot_permissive_consumed && new_value == 1 &&
+	    is_global_init(current)) {
+		selinux_boot_permissive_consumed = true;
+		pr_info("SELinux: keeping initial boot permissive (toggleable via setenforce)\n");
+		length = count;
+		goto out;
+	}
 
 	old_value = enforcing_enabled(state);
 

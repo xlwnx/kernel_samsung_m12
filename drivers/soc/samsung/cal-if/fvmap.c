@@ -5,6 +5,7 @@
 #include <linux/debugfs.h>
 #include <linux/uaccess.h>
 #include <linux/kobject.h>
+#include <linux/math64.h>
 #include <soc/samsung/cal-if.h>
 
 #include "fvmap.h"
@@ -14,6 +15,205 @@
 
 #define FVMAP_SIZE		(SZ_8K)
 #define STEP_UV			(6250)
+#define EXYNOS3830_FIN_KHZ	(26000ULL)
+#define XLWNX_OC_MAX_DOMAINS	(16)
+
+static bool xlwnx_oc_enabled = true;
+static int __init xlwnx_oc_setup(char *str)
+{
+	int val;
+
+	if (get_option(&str, &val))
+		xlwnx_oc_enabled = !!val;
+	return 0;
+}
+early_param("xlwnx_oc", xlwnx_oc_setup);
+
+static char xlwnx_oc_status_buf[4096];
+static size_t xlwnx_oc_status_len;
+
+static ssize_t xlwnx_oc_status_show(struct kobject *kobj,
+				    struct kobj_attribute *attr, char *buf)
+{
+	if (!xlwnx_oc_status_len)
+		return snprintf(buf, PAGE_SIZE, "uninitialized\n");
+	return scnprintf(buf, PAGE_SIZE, "%s", xlwnx_oc_status_buf);
+}
+
+static struct kobj_attribute xlwnx_oc_status_attr =
+	__ATTR(status, 0444, xlwnx_oc_status_show, NULL);
+
+static struct attribute *xlwnx_oc_attrs[] = {
+	&xlwnx_oc_status_attr.attr,
+	NULL,
+};
+
+static const struct attribute_group xlwnx_oc_group = {
+	.attrs = xlwnx_oc_attrs,
+};
+
+static void xlwnx_oc_log(const char *fmt, ...)
+{
+	va_list args;
+	size_t rem;
+
+	if (xlwnx_oc_status_len >= sizeof(xlwnx_oc_status_buf) - 1)
+		return;
+	rem = sizeof(xlwnx_oc_status_buf) - xlwnx_oc_status_len;
+	va_start(args, fmt);
+	xlwnx_oc_status_len += vscnprintf(xlwnx_oc_status_buf + xlwnx_oc_status_len,
+					  rem, fmt, args);
+	va_end(args);
+}
+
+static void xlwnx_try_oc_domain(void __iomem *sram_base,
+				struct fvmap_header *hdr,
+				struct vclk *vclk,
+				struct rate_volt_header *old)
+{
+	unsigned int target_khz = 0, volt_bump_uv = 0, volt_cap_uv = 0;
+	unsigned int top, stock_rate, stock_volt, num_lv;
+	unsigned int pms, stock_p, stock_m, stock_s;
+	unsigned int m_mask, p_mask, s_mask, max_m;
+	unsigned int best_div = 0, best_err = UINT_MAX, new_m, new_pms;
+	unsigned long long calc_khz, new_khz;
+	unsigned int new_volt;
+	struct clocks *clks;
+	struct pll_header *plls;
+	struct cmucal_clk *clk;
+	struct cmucal_pll *pll;
+	unsigned int div;
+
+	if (!hdr || !vclk || !old || hdr->num_of_lv == 0)
+		return;
+
+	num_lv = hdr->num_of_lv;
+	top = (old->table[0].rate >= old->table[num_lv - 1].rate) ? 0 : (num_lv - 1);
+	stock_rate = old->table[top].rate;
+	stock_volt = old->table[top].volt;
+
+	if (vclk->margin_id == MARGIN_LIT || vclk->margin_id == MARGIN_BIG) {
+		target_khz = 2210000;
+		volt_bump_uv = 62500;
+		volt_cap_uv = 1150000;
+	} else if (vclk->margin_id == MARGIN_G3D) {
+		target_khz = 1105000;
+		volt_bump_uv = 56250;
+		volt_cap_uv = 1100000;
+	}
+
+	if (!target_khz) {
+		xlwnx_oc_log("%s: stock top=%u kHz (%u uV) [unchanged]\n",
+			     vclk->name ? vclk->name : "?", stock_rate, stock_volt);
+		return;
+	}
+
+	if (!xlwnx_oc_enabled) {
+		xlwnx_oc_log("%s: stock top=%u kHz (%u uV) [xlwnx_oc=0]\n",
+			     vclk->name ? vclk->name : "?", stock_rate, stock_volt);
+		return;
+	}
+
+	if (stock_rate >= target_khz) {
+		xlwnx_oc_log("%s: stock top=%u kHz already >= target %u\n",
+			     vclk->name ? vclk->name : "?", stock_rate, target_khz);
+		return;
+	}
+
+	if (hdr->num_of_pll < 1 || !vclk->list || !IS_PLL(vclk->list[0])) {
+		xlwnx_oc_log("%s: stock top=%u kHz [skip: no PLL node]\n",
+			     vclk->name ? vclk->name : "?", stock_rate);
+		return;
+	}
+
+	clk = cmucal_get_node(vclk->list[0]);
+	if (!clk) {
+		xlwnx_oc_log("%s: stock top=%u kHz [skip: null cmucal node]\n",
+			     vclk->name ? vclk->name : "?", stock_rate);
+		return;
+	}
+
+	pll = to_pll_clk(clk);
+	if (!pll->m_width || !pll->p_width) {
+		xlwnx_oc_log("%s: stock top=%u kHz [skip: zero PMS width]\n",
+			     vclk->name ? vclk->name : "?", stock_rate);
+		return;
+	}
+
+	clks = sram_base + hdr->o_members;
+	plls = sram_base + clks->addr[0];
+	pms = plls->pms[top];
+
+	m_mask = ((1U << pll->m_width) - 1U) << pll->m_shift;
+	p_mask = ((1U << pll->p_width) - 1U) << pll->p_shift;
+	s_mask = pll->s_width ? (((1U << pll->s_width) - 1U) << pll->s_shift) : 0;
+
+	stock_m = (pms & m_mask) >> pll->m_shift;
+	stock_p = (pms & p_mask) >> pll->p_shift;
+	stock_s = s_mask ? ((pms & s_mask) >> pll->s_shift) : 0;
+
+	if (!stock_p || !stock_m || stock_s > 6) {
+		xlwnx_oc_log("%s: stock top=%u kHz pms=0x%x (p=%u m=%u s=%u) [skip: bad PMS]\n",
+			     vclk->name ? vclk->name : "?", stock_rate, pms,
+			     stock_p, stock_m, stock_s);
+		return;
+	}
+
+	calc_khz = div64_u64(EXYNOS3830_FIN_KHZ * (unsigned long long)stock_m,
+			     (unsigned long long)stock_p << stock_s);
+
+	for (div = 1; div <= 8; div++) {
+		unsigned long long dkhz = div64_u64(calc_khz, div);
+		unsigned int err = (dkhz > stock_rate) ? (dkhz - stock_rate) : (stock_rate - dkhz);
+
+		if (err < best_err) {
+			best_err = err;
+			best_div = div;
+		}
+	}
+
+	/* Require PLL math to match stock frequency within 2% before touching SRAM. */
+	if (!best_div || best_err > (stock_rate / 50U)) {
+		xlwnx_oc_log("%s: stock=%u kHz calc=%llu kHz pms=0x%x (p=%u m=%u s=%u) [skip: mismatch]\n",
+			     vclk->name ? vclk->name : "?", stock_rate, calc_khz, pms,
+			     stock_p, stock_m, stock_s);
+		return;
+	}
+
+	max_m = (1U << pll->m_width) - 1U;
+	new_m = (unsigned int)div64_u64((unsigned long long)target_khz * stock_p * best_div * (1ULL << stock_s),
+					EXYNOS3830_FIN_KHZ);
+	if (new_m <= stock_m || new_m > max_m) {
+		xlwnx_oc_log("%s: stock=%u kHz new_m=%u out of range (%u..%u) [skip]\n",
+			     vclk->name ? vclk->name : "?", stock_rate, new_m, stock_m + 1, max_m);
+		return;
+	}
+
+	new_khz = div64_u64(EXYNOS3830_FIN_KHZ * (unsigned long long)new_m,
+			    ((unsigned long long)stock_p << stock_s) * best_div);
+	if (new_khz <= stock_rate || new_khz > (unsigned long long)(target_khz + 26000U)) {
+		xlwnx_oc_log("%s: stock=%u kHz new_khz=%llu out of bounds [skip]\n",
+			     vclk->name ? vclk->name : "?", stock_rate, new_khz);
+		return;
+	}
+
+	new_volt = rounddown(stock_volt + volt_bump_uv, STEP_UV);
+	if (new_volt > volt_cap_uv)
+		new_volt = rounddown(volt_cap_uv, STEP_UV);
+
+	new_pms = (pms & ~m_mask) | ((new_m << pll->m_shift) & m_mask);
+	plls->pms[top] = new_pms;
+	old->table[top].rate = (unsigned int)new_khz;
+	old->table[top].volt = new_volt;
+
+	pr_info("xlwnx_oc: %s OC %u -> %llu kHz, %u -> %u uV (p=%u m=%u->%u s=%u div=%u pms=0x%x->0x%x)\n",
+		vclk->name ? vclk->name : "?", stock_rate, new_khz,
+		stock_volt, new_volt, stock_p, stock_m, new_m,
+		stock_s, best_div, pms, new_pms);
+	xlwnx_oc_log("%s: OC %u -> %llu kHz, %u -> %u uV (p=%u m=%u->%u s=%u div=%u)\n",
+		     vclk->name ? vclk->name : "?", stock_rate, new_khz,
+		     stock_volt, new_volt, stock_p, stock_m, new_m, stock_s, best_div);
+}
 
 void __iomem *fvmap_base;
 void __iomem *sram_fvmap_base;
@@ -499,6 +699,8 @@ static void fvmap_copy_from_sram(void __iomem *map_base, void __iomem *sram_base
 				pr_info("  DVFS CMU addr:0x%x\n", member_addr);
 		}
 
+		xlwnx_try_oc_domain(sram_base, &fvmap_header[i], vclk, old);
+
 		for (j = 0; j < fvmap_header[i].num_of_lv; j++) {
 			new->table[j].rate = old->table[j].rate;
 			new->table[j].volt = old->table[j].volt;
@@ -528,6 +730,10 @@ int fvmap_init(void __iomem *sram_base)
 
 	if (sysfs_create_group(kobj, &percent_margin_group))
 		pr_err("Fail to create percent_margin group\n");
+
+	kobj = kobject_create_and_add("xlwnx_oc", kernel_kobj);
+	if (kobj && sysfs_create_group(kobj, &xlwnx_oc_group))
+		pr_err("xlwnx_oc: fail to create sysfs group\n");
 
 	return 0;
 }

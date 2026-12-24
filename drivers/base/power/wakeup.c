@@ -19,8 +19,140 @@
 #include <trace/events/power.h>
 #include <linux/memory_hotplug.h>
 #include <linux/wakeup_reason.h>
+#include <linux/miscdevice.h>
+#include <linux/string.h>
 
 #include "power.h"
+
+/* Boeffla wakelock blocker (v1.1.0 compatible sysfs interface, IRQ-safe) */
+#define BOEFFLA_WL_BLOCKER_VERSION	"1.1.0"
+#define LIST_WL_MAX_LEN			1024
+
+static char list_wl_search[LIST_WL_MAX_LEN] = "";
+static bool wl_blocker_debug;
+static DEFINE_SPINLOCK(wl_blocker_lock);
+
+static bool boeffla_wl_is_blocked(const char *name)
+{
+	unsigned long flags;
+	const char *p, *sep;
+	size_t tok_len;
+	bool blocked = false;
+
+	if (!name)
+		return false;
+
+	spin_lock_irqsave(&wl_blocker_lock, flags);
+	p = list_wl_search;
+	while (*p) {
+		sep = strchr(p, ';');
+		tok_len = sep ? (size_t)(sep - p) : strlen(p);
+		if (tok_len > 0) {
+			const char *s = name;
+			size_t name_len = strlen(name);
+
+			if (tok_len <= name_len) {
+				size_t i;
+
+				for (i = 0; i <= name_len - tok_len; i++) {
+					if (!memcmp(s + i, p, tok_len)) {
+						blocked = true;
+						break;
+					}
+				}
+			}
+		}
+		if (blocked || !sep)
+			break;
+		p = sep + 1;
+	}
+	spin_unlock_irqrestore(&wl_blocker_lock, flags);
+
+	if (blocked && wl_blocker_debug)
+		pr_info("boeffla_wl_blocker: blocked '%s'\n", name);
+
+	return blocked;
+}
+
+static ssize_t wakelock_blocker_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	unsigned long flags;
+	ssize_t ret;
+
+	spin_lock_irqsave(&wl_blocker_lock, flags);
+	ret = snprintf(buf, PAGE_SIZE, "%s\n", list_wl_search);
+	spin_unlock_irqrestore(&wl_blocker_lock, flags);
+	return ret;
+}
+
+static ssize_t wakelock_blocker_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	unsigned long flags;
+	size_t len = min(count, (size_t)(LIST_WL_MAX_LEN - 1));
+
+	spin_lock_irqsave(&wl_blocker_lock, flags);
+	memcpy(list_wl_search, buf, len);
+	list_wl_search[len] = '\0';
+	{
+		char *trimmed = strim(list_wl_search);
+
+		if (trimmed != list_wl_search)
+			memmove(list_wl_search, trimmed, strlen(trimmed) + 1);
+	}
+	spin_unlock_irqrestore(&wl_blocker_lock, flags);
+	return count;
+}
+static DEVICE_ATTR_RW(wakelock_blocker);
+
+static ssize_t debug_show(struct device *dev,
+			  struct device_attribute *attr, char *buf)
+{
+	return snprintf(buf, PAGE_SIZE, "%d\n", wl_blocker_debug ? 1 : 0);
+}
+
+static ssize_t debug_store(struct device *dev,
+			   struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	int val;
+
+	if (kstrtoint(buf, 10, &val) == 0)
+		wl_blocker_debug = !!val;
+	return count;
+}
+static DEVICE_ATTR_RW(debug);
+
+static ssize_t version_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	return snprintf(buf, PAGE_SIZE, "%s\n", BOEFFLA_WL_BLOCKER_VERSION);
+}
+static DEVICE_ATTR_RO(version);
+
+static struct attribute *boeffla_wl_blocker_attrs[] = {
+	&dev_attr_wakelock_blocker.attr,
+	&dev_attr_debug.attr,
+	&dev_attr_version.attr,
+	NULL,
+};
+
+static const struct attribute_group boeffla_wl_blocker_group = {
+	.attrs = boeffla_wl_blocker_attrs,
+};
+
+static const struct attribute_group *boeffla_wl_blocker_groups[] = {
+	&boeffla_wl_blocker_group,
+	NULL,
+};
+
+static struct miscdevice boeffla_wl_blocker_device = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "boeffla_wakelock_blocker",
+	.groups = boeffla_wl_blocker_groups,
+};
 
 #ifndef CONFIG_SUSPEND
 suspend_state_t pm_suspend_target_state;
@@ -567,6 +699,9 @@ static void wakeup_source_activate(struct wakeup_source *ws)
 
 	if (WARN_ONCE(wakeup_source_not_registered(ws),
 			"unregistered wakeup source\n"))
+		return;
+
+	if (boeffla_wl_is_blocked(ws->name))
 		return;
 
 	ws->active = true;
@@ -1188,6 +1323,8 @@ static int __init wakeup_sources_debugfs_init(void)
 {
 	wakeup_sources_stats_dentry = debugfs_create_file("wakeup_sources",
 			S_IRUGO, NULL, NULL, &wakeup_sources_stats_fops);
+	if (misc_register(&boeffla_wl_blocker_device))
+		pr_err("boeffla_wl_blocker: failed to register misc device\n");
 	return 0;
 }
 
