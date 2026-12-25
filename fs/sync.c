@@ -16,7 +16,6 @@
 #include <linux/pagemap.h>
 #include <linux/quotaops.h>
 #include <linux/backing-dev.h>
-#include <linux/moduleparam.h>
 #include <linux/version.h>
 #include "internal.h"
 
@@ -449,16 +448,9 @@ SYSCALL_DEFINE1(syncfs, int, fd)
  * @datasync is set only metadata needed to access modified file data is
  * written.
  */
-static bool fsync_enabled = true;
-module_param(fsync_enabled, bool, 0644);
-MODULE_PARM_DESC(fsync_enabled, "Enable or disable fsync/fdatasync calls (toggle with care)");
-
 int vfs_fsync_range(struct file *file, loff_t start, loff_t end, int datasync)
 {
 	struct inode *inode = file->f_mapping->host;
-
-	if (!fsync_enabled)
-		return 0;
 
 	if (!file->f_op->fsync)
 		return -EINVAL;

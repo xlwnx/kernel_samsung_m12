@@ -106,14 +106,9 @@ static int read_interactive_info_array(void)
 	return 0;
 }
 
-extern bool xlwnx_oc_enabled;
-
 static int build_clk_table(void)
 {
-	int stock_rows = dt_info.gpu_dvfs_table_size.row;
-	int col = dt_info.gpu_dvfs_table_size.col;
-	int array_size = stock_rows * col;
-	int extra_rows = 0;
+	int array_size = dt_info.gpu_dvfs_table_size.row * dt_info.gpu_dvfs_table_size.col;
 	u32 *raw_table;
 	int row = 0;
 
@@ -129,72 +124,46 @@ static int build_clk_table(void)
 
 	gpexbe_devicetree_read_u32_array("gpu_dvfs_table", raw_table, array_size);
 
-	/* Keep stock 1001000 kHz intact for Samsung SDHMS/SSRM siop_m12_exynos850.xml,
-	 * and prepend factory sram_fvmap OC steps (1196000, 1105000 kHz) above it. */
-	if (xlwnx_oc_enabled && raw_table[0] == 1001000)
-		extra_rows = 2;
+	clock_table = kcalloc(dt_info.gpu_dvfs_table_size.row, sizeof(*clock_table), GFP_KERNEL);
 
-	clock_table = kcalloc(stock_rows + extra_rows, sizeof(*clock_table), GFP_KERNEL);
-	if (!clock_table) {
-		kfree(raw_table);
-		return -ENOMEM;
-	}
+	for (row = 0; row < dt_info.gpu_dvfs_table_size.row; row++) {
+		int table_idx = row * dt_info.gpu_dvfs_table_size.col;
 
-	for (row = 0; row < stock_rows; row++) {
-		int table_idx = row * col;
-		int dst = row + extra_rows;
-
-		clock_table[dst].clock = raw_table[table_idx];
-		clock_table[dst].min_threshold = raw_table[table_idx + 1];
-		clock_table[dst].max_threshold = raw_table[table_idx + 2];
-		clock_table[dst].down_staycount = raw_table[table_idx + 3];
-		clock_table[dst].mem_freq = raw_table[table_idx + 4];
-		clock_table[dst].cpu_little_min_freq = raw_table[table_idx + 5];
+		clock_table[row].clock = raw_table[table_idx];
+		clock_table[row].min_threshold = raw_table[table_idx + 1];
+		clock_table[row].max_threshold = raw_table[table_idx + 2];
+		clock_table[row].down_staycount = raw_table[table_idx + 3];
+		clock_table[row].mem_freq = raw_table[table_idx + 4];
+		clock_table[row].cpu_little_min_freq = raw_table[table_idx + 5];
 
 		if (dt_info.gpu_pmqos_cpu_cluster_num == 3) {
-			clock_table[dst].cpu_middle_min_freq = raw_table[table_idx + 6];
-			clock_table[dst].cpu_big_max_freq =
+			clock_table[row].cpu_middle_min_freq = raw_table[table_idx + 6];
+			clock_table[row].cpu_big_max_freq =
 				(raw_table[table_idx + 7] ? raw_table[table_idx + 7] : CPU_MAX);
 
 			GPU_LOG(MALI_EXYNOS_INFO,
 				"up [%d] down [%d] staycnt [%d] mif [%d] lit [%d] mid [%d] big [%d]\n",
-				clock_table[dst].max_threshold, clock_table[dst].min_threshold,
-				clock_table[dst].down_staycount, clock_table[dst].mem_freq,
-				clock_table[dst].cpu_little_min_freq,
-				clock_table[dst].cpu_middle_min_freq,
-				clock_table[dst].cpu_big_max_freq);
+				clock_table[row].max_threshold, clock_table[row].min_threshold,
+				clock_table[row].down_staycount, clock_table[row].mem_freq,
+				clock_table[row].cpu_little_min_freq,
+				clock_table[row].cpu_middle_min_freq,
+				clock_table[row].cpu_big_max_freq);
 		} else {
 			// Assuming cpu cluster number is 2
-			clock_table[dst].cpu_big_max_freq =
+			clock_table[row].cpu_big_max_freq =
 				(raw_table[table_idx + 6] ? raw_table[table_idx + 6] : CPU_MAX);
 
 			GPU_LOG(MALI_EXYNOS_INFO,
 				"up [%d] down [%d] staycnt [%d] mif [%d] lit [%d] big [%d]\n",
-				clock_table[dst].max_threshold, clock_table[dst].min_threshold,
-				clock_table[dst].down_staycount, clock_table[dst].mem_freq,
-				clock_table[dst].cpu_little_min_freq,
-				clock_table[dst].cpu_big_max_freq);
+				clock_table[row].max_threshold, clock_table[row].min_threshold,
+				clock_table[row].down_staycount, clock_table[row].mem_freq,
+				clock_table[row].cpu_little_min_freq,
+				clock_table[row].cpu_big_max_freq);
 		}
 
 #if IS_ENABLED(CONFIG_SOC_EXYNOS2100)
-		clock_table[dst].llc_ways = raw_table[table_idx + 8];
+		clock_table[row].llc_ways = raw_table[table_idx + 8];
 #endif
-	}
-
-	if (extra_rows == 2) {
-		clock_table[0] = clock_table[2];
-		clock_table[0].clock = 1196000;
-		clock_table[0].min_threshold = 95;
-		clock_table[0].max_threshold = 100;
-
-		clock_table[1] = clock_table[2];
-		clock_table[1].clock = 1105000;
-		clock_table[1].min_threshold = 85;
-		clock_table[1].max_threshold = 95;
-
-		dt_info.gpu_dvfs_table_size.row = stock_rows + extra_rows;
-		pr_info("gpexbe_dt: expanded gpu_dvfs_table to %d rows (1196/1105/1001..377 MHz)\n",
-			dt_info.gpu_dvfs_table_size.row);
 	}
 
 	//	GPU_LOG(MALI_EXYNOS_WARNING, "G3D %7dKhz ASV is %duV\n", cal_freq, cal_vol);

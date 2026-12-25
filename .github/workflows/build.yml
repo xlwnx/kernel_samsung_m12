@@ -1,4 +1,4 @@
-name: Build xlwnx-OC Kernel (SM-M127F)
+name: Build xlwnx-Stable Kernel (SM-M127F)
 
 on:
   push:
@@ -197,7 +197,7 @@ jobs:
           done
 
           {
-            echo "## xlwnx-OC Build Summary"
+            echo "## xlwnx-Stable Build Summary"
             echo ""
             echo "### Compiler Stages"
             printf "%b\n" "$ATTEMPTS"
@@ -223,18 +223,12 @@ jobs:
             CONFIG_LTO_CLANG \
             CONFIG_THINLTO \
             CONFIG_LTO_NONE \
-            CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL \
-            CONFIG_CPU_FREQ_GOV_BLU_SCHEDUTIL \
-            CONFIG_CPU_FREQ_GOV_ONDEMAND \
-            CONFIG_CPU_FREQ_GOV_CONSERVATIVE \
-            CONFIG_CPU_FREQ_GOV_POWERSAVE \
-            CONFIG_CPU_FREQ_GOV_USERSPACE \
+            CONFIG_CPU_FREQ_DEFAULT_GOV_ENERGYSTEP \
+            CONFIG_CPU_FREQ_GOV_SCHEDUTIL \
+            CONFIG_MQ_IOSCHED_DEADLINE \
             CONFIG_IOSCHED_BFQ \
             CONFIG_CRYPTO_LZ4 \
-            CONFIG_CRYPTO_ZSTD \
             CONFIG_TCP_CONG_BBR \
-            CONFIG_TCP_CONG_WESTWOOD \
-            CONFIG_TCP_CONG_HTCP \
             CONFIG_DEFAULT_TCP_CONG \
             CONFIG_WIREGUARD \
             CONFIG_SECURITY_DEFEX \
@@ -265,7 +259,7 @@ jobs:
           STAGE="${{ steps.compile.outputs.winning_stage }}"
           BUILD_DATE="$(date -u +%Y%m%d)"
           SHORT_SHA="${GITHUB_SHA::7}"
-          ZIP_NAME="xlwnx-OC-SM-M127F-${BUILD_DATE}-${SHORT_SHA}-${STAGE}.zip"
+          ZIP_NAME="xlwnx-Stable-SM-M127F-${BUILD_DATE}-${SHORT_SHA}-${STAGE}.zip"
 
           AK3="${{ runner.temp }}/AnyKernel3"
           rm -rf "$AK3"
@@ -278,7 +272,7 @@ jobs:
 
           ### AnyKernel setup
           properties() { '
-          kernel.string=xlwnx-OC Kernel for Samsung Galaxy M12 (SM-M127F)
+          kernel.string=xlwnx-Stable Kernel for Samsung Galaxy M12 (SM-M127F)
           do.devicecheck=1
           do.modules=0
           do.systemless=0
@@ -338,10 +332,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('build-{0}', github.run_number) }}
-          name: xlwnx-OC SM-M127F (${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('build-{0}', github.run_number) }})
+          name: xlwnx-Stable SM-M127F (${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('build-{0}', github.run_number) }})
           body: |
-            Custom gaming/performance kernel for **Samsung Galaxy M12 (`SM-M127F` / `M127FXXS9DXJ1`, Android 13 One UI 5.x)**.
+            Stability-focused custom kernel for **Samsung Galaxy M12 (`SM-M127F` / `M127FXXS9DXJ1`, Android 13 One UI 5.x)**.
 
+            - **Defaults:** Stock CPU (`2002 MHz`) / GPU (`1001 MHz`) clocks & voltages, stock thermals, stock SIOP charging, stock fsync, stock `energystep` governor, stock SELinux Enforcing, `mq-deadline` I/O (`BFQ` disabled).
+            - **Light safe tweaks:** `lz4` default ZRAM compressor, `bbr` default TCP congestion control, WireGuard built-in, Samsung `DEFEX`/`FIVE`/`PROCA`/`DSMS`/`GAF` disabled for clean root compatibility.
             - **Compiler stage:** `${{ steps.compile.outputs.winning_stage }}`
             - **Compiler:** `${{ steps.compile.outputs.compiler_ver }}`
             - **Flash via TWRP** (AnyKernel3 — preserves stock DTB & Magisk ramdisk).

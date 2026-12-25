@@ -1580,30 +1580,6 @@ static int exynos_tmu_ect_get_param(struct ect_pidtm_block *pidtm_block, char *n
 	return param_value;
 }
 
-static int tmu_temp_offset_c = 10;
-module_param_named(temp_offset_c, tmu_temp_offset_c, int, 0644);
-MODULE_PARM_DESC(temp_offset_c, "Active TMU trip relaxation in C (0..12, capped at 108C)");
-
-static int xlwnx_tmu_relax_trip(int temp_c)
-{
-	int off = tmu_temp_offset_c;
-	int relaxed;
-
-	if (off < 0)
-		off = 0;
-	else if (off > 12)
-		off = 12;
-
-	/* Never touch low hysteresis baseline (<=25C) or emergency hot/crit (>=112C). */
-	if (off == 0 || temp_c <= 25 || temp_c >= 112)
-		return temp_c;
-
-	relaxed = temp_c + off;
-	if (relaxed > 108)
-		relaxed = 108;
-	return relaxed;
-}
-
 static int exynos_tmu_parse_ect(struct exynos_tmu_data *data)
 {
 	struct thermal_zone_device *tz = data->tzd;
@@ -1641,7 +1617,7 @@ static int exynos_tmu_parse_ect(struct exynos_tmu_data *data)
 		pr_info("Trip count parsed from ECT : %d, zone : %s", function->num_of_range, tz->type);
 
 		for (i = 0; i < function->num_of_range; ++i) {
-			temperature = xlwnx_tmu_relax_trip(function->range_list[i].lower_bound_temperature);
+			temperature = function->range_list[i].lower_bound_temperature;
 			freq = function->range_list[i].max_frequency;
 			__tz->trips[i].temperature = temperature  * MCELSIUS;
 			__tz->tbps[i].value = freq;
@@ -1693,7 +1669,7 @@ static int exynos_tmu_parse_ect(struct exynos_tmu_data *data)
 		__tz->ntrips = pidtm_block->num_of_temperature;
 
 		for (i = 0; i < pidtm_block->num_of_temperature; ++i) {
-			temperature = xlwnx_tmu_relax_trip(pidtm_block->temperature_list[i]);
+			temperature = pidtm_block->temperature_list[i];
 			__tz->trips[i].temperature = temperature * MCELSIUS;
 
 			pr_info("Parsed From ECT : [%d] Temperature : %d\n", i, temperature);

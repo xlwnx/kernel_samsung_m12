@@ -13,7 +13,6 @@
 #include "sec_battery_sysfs.h"
 #include "sec_battery_dt.h"
 #include "sec_battery_ttf.h"
-#include <linux/moduleparam.h>
 #if defined(CONFIG_SEC_COMMON)
 #include <linux/sec_common.h>
 #endif
@@ -622,10 +621,6 @@ static int sec_bat_get_siop_scenario_fcc(struct sec_battery_info *battery, int f
 	return siop_fcc;
 }
 
-static bool fast_charge_gaming = true;
-module_param(fast_charge_gaming, bool, 0644);
-MODULE_PARM_DESC(fast_charge_gaming, "Relax SIOP charging limit while screen-on/gaming (keeps temp cutoffs intact)");
-
 static void sec_bat_get_charging_current_by_siop(struct sec_battery_info *battery)
 {
 	int input_current = INT_MAX, charging_current = INT_MAX;
@@ -719,28 +714,6 @@ static void sec_bat_get_charging_current_by_siop(struct sec_battery_info *batter
 				input_current = sec_bat_get_siop_scenario_icl(battery, input_current, scenario_idx, SIOP_CURR_TYPE_NV);
 				charging_current = sec_bat_get_siop_scenario_fcc(battery, charging_current, scenario_idx, SIOP_CURR_TYPE_NV);
 			}
-		}
-		if (fast_charge_gaming) {
-			if (is_hv_wire_type(battery->cable_type) &&
-			    is_hv_wire_type(battery->wire_status) &&
-			    !is_hv_wire_12v_type(battery->cable_type)) {
-				int target_in = (battery->siop_level == 0) ? 1200 : 1500;
-
-				if (input_current < target_in)
-					input_current = target_in;
-				if (charging_current < 1800)
-					charging_current = 1800;
-			} else if (!is_wireless_type(battery->cable_type) &&
-				   !is_pd_wire_type(battery->cable_type)) {
-				if (input_current < 2000)
-					input_current = 2000;
-				if (charging_current < 1800)
-					charging_current = 1800;
-			}
-			if (input_current > battery->pdata->max_input_current)
-				input_current = battery->pdata->max_input_current;
-			if (charging_current > battery->pdata->max_charging_current)
-				charging_current = battery->pdata->max_charging_current;
 		}
 		sec_vote(battery->input_vote, VOTER_SIOP, true, input_current);
 		sec_vote(battery->fcc_vote, VOTER_SIOP, true, charging_current);

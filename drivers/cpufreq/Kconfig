@@ -219,15 +219,6 @@ config CPU_FREQ_GOV_SCHEDUTIL
 
 	  If in doubt, say N.
 
-config CPU_FREQ_GOV_BLU_SCHEDUTIL
-	bool "'blu_schedutil' cpufreq policy governor"
-	depends on CPU_FREQ && SMP && CPU_FREQ_GOV_SCHEDUTIL
-	select CPU_FREQ_GOV_ATTR_SET
-	select IRQ_WORK
-	help
-	  Gaming-tuned schedutil variant with faster ramp-up and configurable
-	  rate limits (blu_schedutil).
-
 config CPU_FREQ_GOV_ENERGYSTEP
 	bool "'energystep' cpufreq policy governor"
 	depends on CPU_FREQ && SMP
